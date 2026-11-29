@@ -1744,14 +1744,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None if IN_PC.get() => {
                 let mut made = None;
                 let levels = u32::from(r.desc.mip_levels).max(base.saturating_add(1));
-                // At the host-pool limit, retry progressively smaller mip chains.
+                // At the host-memory texture limit, retry smaller mip chains.
                 for candidate in base..levels {
+                    PC_LIMIT_BLOCKED.with(|blocked| blocked.set(false));
                     made = host_texture(&r.desc.from_level(candidate), r.host.state, clear);
                     if made.is_some() {
                         base = candidate;
                         break;
                     }
-                    if !crate::pool::pc_texture_limit_reached() {
+                    if !PC_LIMIT_BLOCKED.with(|blocked| blocked.replace(false)) {
                         break;
                     }
                     pc_limit_blocked = true;
@@ -1768,7 +1769,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     count,
                     base,
                     levels = r.desc.mip_levels,
-                    "host texture mipmaps clamped to stay within the PC texture-pool limit"
+                    "host texture mipmaps clamped to stay within the PC texture budget"
                 );
             }
         }
@@ -2870,6 +2871,7 @@ pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 thread_local! {
     static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PC_LIMIT_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3046,9 +3048,22 @@ fn host_texture_as(
         });
         return Some(t);
     }
-    if pc && crate::pool::pc_texture_limit_reached() {
-        return None;
-    }
+    let mut pc_reservation = if pc {
+        // Account for direct L0 allocations together with the PC pool blocks.
+        // SAFETY: this is a plain allocation-info query on the host description.
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes;
+        if bytes == u64::MAX {
+            tracing::warn!(desc = ?d, "could not size a direct PC texture allocation");
+            return None;
+        }
+        if !crate::pool::reserve_pc_direct(bytes) {
+            PC_LIMIT_BLOCKED.with(|blocked| blocked.set(true));
+            return None;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -3095,12 +3110,18 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if let Some(bytes) = pc_reservation.take() {
+            crate::pool::track_pc_direct(t, bytes);
+        }
         if pc {
             note_in_pc(&host.device, t);
         }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if pc { " (PC memory)" } else { "" })
         });
+    }
+    if let Some(bytes) = pc_reservation {
+        crate::pool::release_pc_direct(bytes);
     }
     texture
 }

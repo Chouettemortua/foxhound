@@ -59,7 +59,7 @@ fn pack() -> bool {
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
 const PC_BLOCK: u64 = 16 << 20;
-/// Hard limit for blocks backing textures in host memory.
+/// Hard limit for pooled blocks and direct texture allocations in host memory.
 const PC_TEXTURE_LIMIT: u64 = 4 << 30;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
@@ -257,6 +257,8 @@ struct Pool<B> {
     most: usize,
     block_size: u64,
     max_bytes: u64,
+    /// Direct host-memory textures sharing this pool's allocation budget.
+    direct_bytes: u64,
     retry_growth_at: u64,
 }
 
@@ -267,7 +269,16 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_limit(most: usize, block_size: u64, max_bytes: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, max_bytes, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            block_size,
+            max_bytes,
+            direct_bytes: 0,
+            retry_growth_at: 0,
+        }
     }
 
     fn size(&self) -> u64 {
@@ -367,7 +378,23 @@ impl<B: Clone> Pool<B> {
     }
 
     fn can_grow(&self) -> bool {
-        self.blocks().saturating_add(1) as u64 <= self.max_bytes / self.size()
+        self.allocated_bytes().saturating_add(self.direct_bytes).saturating_add(self.size()) <= self.max_bytes
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        (self.blocks() as u64).saturating_mul(self.size())
+    }
+
+    fn reserve_direct(&mut self, bytes: u64) -> bool {
+        if self.allocated_bytes().saturating_add(self.direct_bytes).saturating_add(bytes) > self.max_bytes {
+            return false;
+        }
+        self.direct_bytes += bytes;
+        true
+    }
+
+    fn release_direct(&mut self, bytes: u64) {
+        self.direct_bytes = self.direct_bytes.saturating_sub(bytes);
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -440,9 +467,31 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether host texture blocks have reached their hard allocation limit.
-pub(crate) fn pc_texture_limit_reached() -> bool {
-    !lock(&PC_TEXTURES).can_grow()
+/// Reserves host-memory budget for a texture allocated outside the PC pool.
+pub(crate) fn reserve_pc_direct(bytes: u64) -> bool {
+    lock(&PC_TEXTURES).reserve_direct(bytes)
+}
+
+/// Releases budget reserved for a host-memory texture outside the PC pool.
+pub(crate) fn release_pc_direct(bytes: u64) {
+    lock(&PC_TEXTURES).release_direct(bytes);
+}
+
+/// Keeps a direct texture's reservation until the resource itself is released.
+pub(crate) fn track_pc_direct(texture: &ID3D12Resource, bytes: u64) {
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        kind: ReclaimKind::PcDirect { bytes },
+    }));
+    // SAFETY: this transfers the interface reference to the resource.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if texture.SetPrivateDataInterface(&DIRECT_KEY, &object).is_err() {
+            tracing::warn!(bytes, "could not track a direct PC texture allocation; keeping its budget reserved");
+            std::mem::forget(object);
+        }
+    }
 }
 
 /// Bytes of the pieces textures hold now.
@@ -538,8 +587,12 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
-    piece: Piece,
-    pc: bool,
+    kind: ReclaimKind,
+}
+
+enum ReclaimKind {
+    Piece { piece: Piece, pc: bool },
+    PcDirect { bytes: u64 },
 }
 
 struct Methods([*const (); 3]);
@@ -576,11 +629,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if gone.pc {
-                lock(&PC_TEXTURES).give(gone.piece, now());
-            } else {
-                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-                lock(&TEXTURES).give(gone.piece, now());
+            match gone.kind {
+                ReclaimKind::Piece { piece, pc: true } => lock(&PC_TEXTURES).give(piece, now()),
+                ReclaimKind::Piece { piece, pc: false } => {
+                    HELD.fetch_sub(piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES).give(piece, now());
+                }
+                ReclaimKind::PcDirect { bytes } => release_pc_direct(bytes),
             }
         }
         left
@@ -751,6 +806,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// The private data of a texture cut from a block ([`give_back_with`]).
 const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+const DIRECT_KEY: GUID = GUID::from_u128(0xeb15b234_2319_4a36_9f8b_e01cd52e788e);
 
 /// Whether `texture` was cut from a block (a placed resource), not an
 /// allocation of its own: only those may get an aliasing barrier.
@@ -762,7 +818,11 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        kind: ReclaimKind::Piece { piece, pc },
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1032,6 +1092,23 @@ mod tests {
         assert_eq!(made.get(), 1);
         assert_eq!(pool.blocks() as u64 * pool.size(), 1024);
         assert!(!pool.can_grow());
+    }
+
+    #[test]
+    fn direct_allocations_share_the_pool_hard_byte_limit() {
+        let mut pool: Pool<u32> = Pool::with_limit(2, 1024, 2048);
+        assert!(pool.reserve_direct(1025));
+        assert!(!pool.can_grow());
+        assert!(!pool.reserve_direct(1024));
+        pool.release_direct(1025);
+        assert!(pool.can_grow());
+        assert!(pool.take(512, 1, 0, || Some(1)).is_some());
+        assert!(pool.take(512, 1, 0, || Some(1)).is_some());
+        assert!(pool.reserve_direct(1024));
+        assert!(!pool.can_grow());
+        assert!(!pool.reserve_direct(1));
+        pool.release_direct(1024);
+        assert!(pool.can_grow());
     }
 
     #[test]
