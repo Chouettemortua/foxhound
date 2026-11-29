@@ -78,6 +78,24 @@ You need about 30 minutes and 10 GB of free disk space.
 Without the launcher: `cargo build --release --locked -p victory`, then `scripts\play-foxhound.ps1 -Exe <your
 copy's folder or .exe>` (see *Run*).
 
+### CMake and Ninja
+
+The project is a Rust workspace; CMake and Ninja drive the pinned Cargo toolchain rather than compiling Rust
+directly. On Windows, install CMake and Ninja in addition to the tools above, then run:
+
+```powershell
+winget install Kitware.CMake
+winget install Ninja-build.Ninja
+cmake --preset windows-ninja
+cmake --build --preset windows-ninja
+cmake --build --preset windows-ninja --target foxhound-clippy
+ctest --preset windows-ninja
+```
+
+The build and Cargo outputs stay under `out\build\windows-ninja`. The optional `foxhound-clippy-all-features`
+and `foxhound-policy` targets run the stricter lint and repository asset-policy checks. To produce the launcher
+and release package, continue to use `.\scripts\build-launcher.ps1 -Package`.
+
 ## Where it stands
 
 Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the Xbox Series
@@ -94,6 +112,12 @@ the run (a second start, not a first). 30 fps (33.3 ms) is the title's own limit
 | Start of a scene | its first seconds at 40-55 ms while it streams in; the first scene's first second up to 0.4 s a frame |
 | Heavier scenes past the boat ride | one played session: four minutes at 16 to 21 fps with 8,000 draws a frame (before this release) |
 | Memory | flat for 25 minutes: 27 GB committed (keep the page file on), 14 to 21 GB of RAM in use, 11.7 GB of VRAM on the 12 GB card. Before this release: 25 GB growing to 34 GB in 20 minutes |
+
+On hosts with 8-16 GiB of physical RAM, the accounted payload of the reconstructible texture-staging cache is
+capped at 512 MiB; hosts with 8 GiB or less get a 256 MiB cap. Entries are evicted least-recently-used, while
+staging resources referenced by an in-flight command list remain pinned. This is not a process-wide memory cap:
+live title and GPU allocations remain necessary, and 16 GiB systems are not yet validated against the measured
+32 GB test setup.
 
 These are pre.3's. pre.4 was measured in shorter runs only (9 minutes through the launcher, three 7-minute
 diagnostics runs): opening cutscenes 36.0 ms mean (pre.3: 36.3), the first minute of driving 38.7 ms (40.2),
@@ -382,6 +406,42 @@ cargo build --release --locked -p victory
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
 `cargo build --locked --profile diag -p victory --features diagnostics`.
+
+### Profiling with PIX or Nsight Graphics
+
+The diagnostics build already records CPU work and GPU submissions. For a comparable run, prepare shaders and
+pipelines first, then capture the same warmed-up scene (not the first-run compilation stutter). Install
+[PIX](https://devblogs.microsoft.com/pix/download/) or [NVIDIA Nsight Graphics](https://developer.nvidia.com/nsight-graphics),
+start the game with diagnostics enabled, and attach the profiler to `victory.exe` rather than the launcher.
+
+The following writes a three-frame timeline and a CPU stack sample outside the repository:
+
+```powershell
+New-Item -ItemType Directory -Force 'D:\foxhound-profiles' | Out-Null
+.\scripts\play-foxhound.ps1 `
+    -Exe 'D:\Games\MyDump\game_scarlett_master.exe' `
+    -Build diag `
+    -More @{
+        VICTORY_D3D12_DRED = '1'
+        VICTORY_TIMELINE = 'D:\foxhound-profiles\frame.json'
+        VICTORY_TIMELINE_AT = '120'
+        VICTORY_TIMELINE_FRAMES = '3'
+        VICTORY_CARD_SPANS = '1'
+        VICTORY_PROFILE = '120,132,5,D:\foxhound-profiles\cpu.txt'
+    }
+```
+
+Attach PIX or Nsight Graphics to the running `victory.exe` and capture those same frames. With full DRED enabled,
+foxhound emits D3D12 command markers that appear in the GPU event timeline. The JSON timeline can also be opened
+in Perfetto or `chrome://tracing`; its companion `.txt` summarizes the frame's CPU work, waits, kernel calls, and
+GPU submissions. The CPU profile samples thread stacks (including time in system calls), while the log's
+`VICTORY_CARD_SPANS` line reports GPU submission busy time and idle gaps.
+
+For slower, per-command GPU timings in the log, run a separate diagnostics pass with `VICTORY_GPU_TIMING=1`
+(keep `VICTORY_D3D12_DRED=1` for command names). This times lists individually and changes submission behavior,
+so do not use it as the unperturbed PIX/Nsight frame-time capture. A D3D12 copy event identifies a transfer
+operation, not its physical PCIe byte count; use Nsight's supported hardware bus metrics, when available for the
+GPU and driver, to measure PCIe traffic.
 
 ## Set up
 

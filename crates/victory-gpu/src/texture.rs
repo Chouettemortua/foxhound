@@ -168,6 +168,121 @@ unsafe impl Send for Staging {}
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING_CACHE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+const STAGING_IDLE_FRAMES: u64 = 4;
+
+#[derive(Clone, Copy)]
+struct StagingCacheEntry {
+    key: usize,
+    bytes: u64,
+    used: u64,
+    evictable: bool,
+    expired: bool,
+}
+
+fn staging_cache_entries(
+    map: &HashMap<usize, Arc<Staging>>,
+    idle_ms: Option<u64>,
+) -> Vec<StagingCacheEntry> {
+    map.iter()
+        .map(|(&key, staging)| {
+            let used = staging.used.load(std::sync::atomic::Ordering::Relaxed);
+            StagingCacheEntry {
+                key,
+                bytes: staging.bytes,
+                used,
+                evictable: Arc::strong_count(staging) == 1,
+                expired: idle_ms.is_some_and(|ms| {
+                    crate::host::long_ago(used, ms, STAGING_IDLE_FRAMES)
+                }),
+            }
+        })
+        .collect()
+}
+
+fn staging_cache_victims(entries: &[StagingCacheEntry], budget: u64) -> Vec<usize> {
+    let mut total = entries
+        .iter()
+        .fold(0u64, |bytes, entry| bytes.saturating_add(entry.bytes));
+    let mut oldest = entries.to_vec();
+    oldest.sort_unstable_by_key(|entry| (entry.used, entry.key));
+    let mut victims = Vec::new();
+    for entry in oldest {
+        if entry.evictable && (total > budget || entry.expired) {
+            victims.push(entry.key);
+            total = total.saturating_sub(entry.bytes);
+        }
+    }
+    victims
+}
+
+fn remove_staging_cache_entries(
+    map: &mut HashMap<usize, Arc<Staging>>,
+    victims: &[usize],
+) -> (u64, u64) {
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    for key in victims {
+        if let Some(staging) = map.remove(key) {
+            removed += 1;
+            bytes = bytes.saturating_add(staging.bytes);
+        }
+    }
+    if removed > 0 {
+        STAGING_CACHE_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        LET_GO[0].fetch_add(removed, std::sync::atomic::Ordering::Relaxed);
+        LET_GO[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    (removed, bytes)
+}
+
+#[cfg(test)]
+mod staging_cache_tests {
+    use super::{StagingCacheEntry, staging_cache_victims};
+
+    fn entry(
+        key: usize,
+        bytes: u64,
+        used: u64,
+        evictable: bool,
+        expired: bool,
+    ) -> StagingCacheEntry {
+        StagingCacheEntry {
+            key,
+            bytes,
+            used,
+            evictable,
+            expired,
+        }
+    }
+
+    #[test]
+    fn lru_evicts_oldest_unpinned_entries_until_under_budget() {
+        let entries = [
+            entry(1, 60, 1, true, false),
+            entry(2, 30, 2, false, false),
+            entry(3, 50, 3, true, false),
+        ];
+        assert_eq!(staging_cache_victims(&entries, 80), vec![1]);
+    }
+
+    #[test]
+    fn expired_entries_are_evicted_even_when_under_budget() {
+        let entries = [
+            entry(1, 20, 1, true, true),
+            entry(2, 20, 2, true, false),
+        ];
+        assert_eq!(staging_cache_victims(&entries, 100), vec![1]);
+    }
+
+    #[test]
+    fn in_flight_entries_are_never_evicted() {
+        let entries = [entry(1, 100, 1, false, true)];
+        assert!(staging_cache_victims(&entries, 0).is_empty());
+    }
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -546,26 +661,24 @@ pub(crate) fn memory() -> [u64; 3] {
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
-/// Staging buffers let go as idle since the start, and their bytes.
+/// Staging buffers evicted from the cache, idle or by its LRU budget, and
+/// their bytes.
 static LET_GO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// For the memory line: staging buffers let go as idle, and their bytes.
+/// For the memory line: staging buffers evicted from the cache, and their
+/// bytes.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn let_go() -> [u64; 2] {
     use std::sync::atomic::Ordering::Relaxed;
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
-/// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
-/// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
-/// texture, kept so that an unchanged texture is not uploaded again, and
-/// those of textures no longer sampled were kept for the run (2,246 of
-/// them, 2.1 GB, at the end of run 24). The next list that samples such a
-/// texture makes a staging buffer anew, detiles and uploads once more.
+/// Evicts idle staging buffers and least-recently-used entries until the
+/// retained cache fits its RAM-dependent budget. Buffers referenced by a
+/// list are pinned until that list resets; evicted contents can be rebuilt
+/// from the title's memory.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -574,23 +687,40 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+    let budget = crate::residency::staging_cache_budget();
+    let (went, bytes) = if STAGING_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed) > budget {
+        let entries = staging_cache_entries(map, Some(idle_ms));
+        let victims = staging_cache_victims(&entries, budget);
+        remove_staging_cache_entries(map, &victims)
+    } else {
+        let (mut removed, mut bytes) = (0u64, 0u64);
+        map.retain(|_, staging| {
+            let idle = Arc::strong_count(staging) == 1
+                && crate::host::long_ago(
+                    staging.used.load(std::sync::atomic::Ordering::Relaxed),
+                    idle_ms,
+                    STAGING_IDLE_FRAMES,
+                );
+            if idle {
+                removed += 1;
+                bytes = bytes.saturating_add(staging.bytes);
+            }
+            !idle
+        });
+        if removed > 0 {
+            STAGING_CACHE_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+            LET_GO[0].fetch_add(removed, std::sync::atomic::Ordering::Relaxed);
+            LET_GO[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         }
-        keep
-    });
+        (removed, bytes)
+    };
     if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} staging buffers evicted from the bounded cache ({} KiB)",
+                bytes >> 10
+            )
+        });
     }
 }
 
@@ -676,7 +806,9 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+        if let Some(staging) = map.remove(&resource) {
+            STAGING_CACHE_BYTES.fetch_sub(staging.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
@@ -1865,7 +1997,9 @@ impl Staging {
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+        if let Some(staging) = map.remove(&(resource as usize)) {
+            STAGING_CACHE_BYTES.fetch_sub(staging.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -2319,7 +2453,35 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
+    let key = resource as usize;
+    if let Some(previous) = map.remove(&key) {
+        STAGING_CACHE_BYTES.fetch_sub(previous.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    let budget = crate::residency::staging_cache_budget();
+    let cache_bytes = STAGING_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let (went, bytes) = if s.bytes <= budget && cache_bytes.saturating_add(s.bytes) > budget {
+        let entries = staging_cache_entries(map, None);
+        // Leave headroom so bursts of texture streaming do not sort the
+        // entire cache again for each following allocation.
+        let target = (budget - s.bytes).min(budget.saturating_mul(3) / 4);
+        let victims = staging_cache_victims(&entries, target);
+        remove_staging_cache_entries(map, &victims)
+    } else {
+        (0, 0)
+    };
+    if went > 0 {
+        crate::host::trail(|| {
+            format!(
+                "staging LRU: {went} buffers evicted to stay within the cache budget ({} KiB)",
+                bytes >> 10
+            )
+        });
+    }
+    let retained = STAGING_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    if s.bytes <= budget && retained.saturating_add(s.bytes) <= budget {
+        map.insert(key, s.clone());
+        STAGING_CACHE_BYTES.fetch_add(s.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     Some(s)
 }
 

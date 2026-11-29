@@ -110,6 +110,33 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+/// Maximum accounted payload bytes retained by the reconstructible
+/// texture-staging cache.
+/// Live or in-flight staging buffers are not evictable; this bounds the
+/// cache's retained entries, not the title's total process memory.
+pub(crate) fn staging_cache_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let Some(status) = memory_status() else {
+            tracing::warn!("could not read physical RAM; texture staging cache retention disabled");
+            return 0;
+        };
+        staging_cache_budget_for(status.ullTotalPhys)
+    })
+}
+
+fn staging_cache_budget_for(total_physical: u64) -> u64 {
+    if total_physical <= 8 * GIB {
+        256 * MIB
+    } else if total_physical <= 16 * GIB {
+        512 * MIB
+    } else if total_physical <= 32 * GIB {
+        GIB
+    } else {
+        2 * GIB
+    }
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -212,5 +239,13 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn staging_cache_budget_scales_with_installed_ram() {
+        assert_eq!(staging_cache_budget_for(8 * GIB), 256 * MIB);
+        assert_eq!(staging_cache_budget_for(16 * GIB), 512 * MIB);
+        assert_eq!(staging_cache_budget_for(32 * GIB), GIB);
+        assert_eq!(staging_cache_budget_for(64 * GIB), 2 * GIB);
     }
 }

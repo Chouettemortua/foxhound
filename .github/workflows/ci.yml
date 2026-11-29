@@ -24,10 +24,16 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> out/build/windows-ninja/cargo
+      - name: Configure CMake and Ninja
+        run: cmake --preset windows-ninja
+      - name: Build workspace
+        run: cmake --build --preset windows-ninja
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cmake --build --preset windows-ninja --target foxhound-clippy
       - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cmake --build --preset windows-ninja --target foxhound-clippy-all-features
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
-        run: cargo test --workspace --locked
+        run: ctest --preset windows-ninja
