@@ -1737,15 +1737,48 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         MADE_IN_PC.set(false);
+        let requested_base = base;
+        let mut pc_limit_blocked = false;
         let texture = match texture {
             Some(texture) => Some(texture),
+            None if IN_PC.get() => {
+                let mut made = None;
+                let levels = u32::from(r.desc.mip_levels).max(base.saturating_add(1));
+                // At the host-pool limit, retry progressively smaller mip chains.
+                for candidate in base..levels {
+                    made = host_texture(&r.desc.from_level(candidate), r.host.state, clear);
+                    if made.is_some() {
+                        base = candidate;
+                        break;
+                    }
+                    if !crate::pool::pc_texture_limit_reached() {
+                        break;
+                    }
+                    pc_limit_blocked = true;
+                }
+                made
+            }
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        if base > requested_base {
+            static CLAMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = CLAMPED.fetch_add(1, Relaxed) + 1;
+            if count == 1 || count.is_multiple_of(1000) {
+                tracing::info!(
+                    count,
+                    base,
+                    levels = r.desc.mip_levels,
+                    "host texture mipmaps clamped to stay within the PC texture-pool limit"
+                );
+            }
+        }
         if MADE_IN_PC.replace(false) {
             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
         }
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !pc_limit_blocked {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -3004,6 +3037,9 @@ fn host_texture_as(
             )
         });
         return Some(t);
+    }
+    if pc && crate::pool::pc_texture_limit_reached() {
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

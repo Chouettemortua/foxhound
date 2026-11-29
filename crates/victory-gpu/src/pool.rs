@@ -59,6 +59,8 @@ fn pack() -> bool {
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
 const PC_BLOCK: u64 = 16 << 20;
+/// Hard limit for blocks backing textures in host memory.
+const PC_TEXTURE_LIMIT: u64 = 4 << 30;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -254,13 +256,18 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     block_size: u64,
+    max_bytes: u64,
     retry_growth_at: u64,
 }
 
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, retry_growth_at: 0 }
+        Pool::with_limit(most, block_size, u64::MAX)
+    }
+
+    const fn with_limit(most: usize, block_size: u64, max_bytes: u64) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, max_bytes, retry_growth_at: 0 }
     }
 
     fn size(&self) -> u64 {
@@ -349,7 +356,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        if now < self.retry_growth_at || !self.can_grow() {
             return None;
         }
         let block = make();
@@ -357,6 +364,10 @@ impl<B: Clone> Pool<B> {
             self.retry_growth_at = now.saturating_add(500);
         }
         block
+    }
+
+    fn can_grow(&self) -> bool {
+        self.blocks().saturating_add(1) as u64 <= self.max_bytes / self.size()
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -421,11 +432,17 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
-static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
+static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_limit(STAGING_KEPT, PC_BLOCK, PC_TEXTURE_LIMIT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether host texture blocks have reached their hard allocation limit.
+pub(crate) fn pc_texture_limit_reached() -> bool {
+    !lock(&PC_TEXTURES).can_grow()
 }
 
 /// Bytes of the pieces textures hold now.
@@ -936,6 +953,22 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn pool_growth_never_exceeds_its_hard_byte_limit() {
+        let mut pool: Pool<u32> = Pool::with_limit(2, 1024, 1024);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        assert!(pool.take(512, 1, 0, make).is_some());
+        assert!(pool.take(512, 1, 0, make).is_some());
+        assert!(pool.take(1, 1, 0, make).is_none());
+        assert_eq!(made.get(), 1);
+        assert_eq!(pool.blocks() as u64 * pool.size(), 1024);
+        assert!(!pool.can_grow());
     }
 
     #[test]
